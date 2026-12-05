@@ -98,7 +98,7 @@ static uint32_t hardware_errors_mask = 0;
 RTC_DATA_ATTR static int mode = 0;
 RTC_DATA_ATTR static uint64_t time_to_sleep_enter = 0;
 RTC_DATA_ATTR static int rtc_saved_file_index = 0; // Текущий индекс файла
-static uint64_t session_start_us;
+static uint64_t boot_time_us = 0;
 static bool ota_requested = false; // Отложенный перезапуск после обновления ПО
 static bool photo_saved_this_boot = false; //Флаг того, что кадр был снят в этой сессии, а не когда либо раньше.
 static uint32_t sleep_interval_sec = TARGET_PERIOD_SEC;
@@ -140,6 +140,16 @@ static camera_config_t camera_config = {
     .fb_location = CAMERA_FB_IN_PSRAM,
     .grab_mode = CAMERA_GRAB_WHEN_EMPTY,
 };
+
+// Возвращает точное полное время бодрствования чипа в микросекундах
+static inline int64_t get_total_awake_us(void) {
+    return esp_timer_get_time() + boot_time_us;
+}
+
+// Возвращает точное полное время бодрствования в секундах
+static inline uint64_t get_total_awake_sec(void) {
+    return get_total_awake_us() / 1000000ULL;
+}
 
 static esp_err_t init_camera(void)
 {
@@ -431,73 +441,79 @@ bool send_info()
 
         ESP_LOGI(TAG, "Получен сетевой пакет (%d байт): %s", rx_len, rx_buf);
 
-		// --- 0. Обработка команды изменения интервала съемки --- 
-		char *int_ptr = strstr(rx_buf, "INT:");
-		if (int_ptr) {
-			uint32_t new_sec = 0;
-			// Защита: от 5 секунд до 604800 секунд (1 неделя)
-			if (sscanf(int_ptr, "INT:%lu", &new_sec) == 1 && new_sec >= 15 && new_sec <= 604800) {
-				save_sleep_interval_sec(new_sec);
-				sleep_interval_sec = new_sec; // Применяем сразу для текущего сна
-			} else {
-				ESP_LOGE("NVS_CFG", "[-] Некорректный интервал! Допустимо от 5 до 604800 сек.");
-			}
-		}
+        // --- 1. ЧИСТЫЙ ПАКЕТ ИНДЕКСА (ровно 4 байта без текстовых команд) ---
+        if (rx_len == 4) {
+            int32_t rx_index = -1; 
+            memcpy(&rx_index, rx_buf, 4); 
+            server_requested_index = rx_index;
+            ESP_LOGW(TAG, "[🎯] Получен индекс синхронизации от смартфона: %d", server_requested_index);
+            break; // Получили индекс — выходим к отправке фоток!
+        }
 
-		// --- 1. ОБРАБОТКА КОМАНДЫ СИНХРОНИЗАЦИИ ВРЕМЕНИ + ПЕРЕИМЕНОВАНИЕ ---
+        // Ищем указатели на все возможные команды в пакете
+        char *int_ptr  = strstr(rx_buf, "INT:");
         char *time_ptr = strstr(rx_buf, "TIME:");
-		if (time_ptr) {
-			uint64_t timestamp_sec = 0;
-			if (sscanf(time_ptr, "TIME:%llu", &timestamp_sec) == 1) {
-				
-				int last_captured_index = rtc_saved_file_index;
+        char *ota_ptr  = strstr(rx_buf, "OTA:");
 
-				struct timeval tv = { .tv_sec = timestamp_sec, .tv_usec = 0 };
-				settimeofday(&tv, NULL);
-				rtc_saved_file_index = 0; 
-				
-				time_t now; struct tm timeinfo; time(&now); localtime_r(&now, &timeinfo);
-				char time_str[64]; strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", &timeinfo);
-				ESP_LOGW("RTC_SYNC", "[⏰] Ручная корректировка времени выполнена: %s", time_str);
+        // --- 2. ОБРАБОТКА КОМАНДЫ ИЗМЕНЕНИЯ ИНТЕРВАЛА СЪЕМКИ --- 
+        if (int_ptr) {
+            uint32_t new_sec = 0;
+            if (sscanf(int_ptr, "INT:%lu", &new_sec) == 1 && new_sec >= 15 && new_sec <= 604800) {
+                save_sleep_interval_sec(new_sec);
+                sleep_interval_sec = new_sec;
+            } else {
+                ESP_LOGE("NVS_CFG", "[-] Некорректный интервал! Допустимо от 15 до 604800 сек.");
+            }
+        }
 
-				// Проверяем наш флаг: был ли файл снят именно на ЭТОМ просыпании?
-				if (photo_saved_this_boot && last_captured_index > 0) {
-					char old_path[64];
-					if (find_file_by_index(last_captured_index, old_path, sizeof(old_path))) {
-						char new_path[64];
-						snprintf(new_path, sizeof(new_path), FILE_PATTERN, 
-								 MOUNT_POINT,
-								 (timeinfo.tm_year + 1900), (timeinfo.tm_mon + 1), timeinfo.tm_mday,
-								 timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec,
-								 last_captured_index);
+        // --- 3. ОБРАБОТКА КОМАНДЫ СИНХРОНИЗАЦИИ ВРЕМЕНИ + ПЕРЕИМЕНОВАНИЕ ---
+        if (time_ptr) {
+            uint64_t timestamp_sec = 0;
+            if (sscanf(time_ptr, "TIME:%llu", &timestamp_sec) == 1) {
+                int last_captured_index = rtc_saved_file_index;
 
-						if (rename(old_path, new_path) == 0) {
-							ESP_LOGW("RTC_SYNC", "[🎉] Свежий кадр переименован под новое время: %s", new_path);
-							photo_saved_this_boot = false; // Защищаем от повторного переименования
-						}
-					}
-				}
-			}
-		}
+                struct timeval tv = { .tv_sec = timestamp_sec, .tv_usec = 0 };
+                settimeofday(&tv, NULL);
+                rtc_saved_file_index = 0; 
+                
+                time_t now; struct tm timeinfo; time(&now); localtime_r(&now, &timeinfo);
+                char time_str[64]; strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", &timeinfo);
+                ESP_LOGW("RTC_SYNC", "[⏰] Ручная корректировка времени выполнена: %s", time_str);
 
-        // --- 2. ОБРАБОТКА КОМАНДЫ ФОРМАТИРОВАНИЯ ---
+                if (photo_saved_this_boot && last_captured_index > 0) {
+                    char old_path[64];
+                    if (find_file_by_index(last_captured_index, old_path, sizeof(old_path))) {
+                        char new_path[64];
+                        snprintf(new_path, sizeof(new_path), FILE_PATTERN, 
+                                 MOUNT_POINT,
+                                 (timeinfo.tm_year + 1900), (timeinfo.tm_mon + 1), timeinfo.tm_mday,
+                                 timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec,
+                                 last_captured_index);
+
+                        if (rename(old_path, new_path) == 0) {
+                            ESP_LOGW("RTC_SYNC", "[🎉] Свежий кадр переименован под новое время: %s", new_path);
+                            photo_saved_this_boot = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- 4. ОБРАБОТКА КОМАНДЫ ФОРМАТИРОВАНИЯ ---
         if (strstr(rx_buf, "FORMAT_SD") != NULL) {
             ESP_LOGW(TAG, "💾 Запрос FORMAT SD-карты принят!");
             format_requested = true;
         }
 
-        // --- 3. ОБРАБОТКА СТАНДАРТНОГО ИНДЕКСА СИНХРОНИЗАЦИИ ФОТОК ---
-        // Если прилетело ровно 4 байта (числовой индекс от старой логики телефона)
-        if (rx_len == 4 && !time_ptr) {
-            int32_t rx_index = -1; 
-            memcpy(&rx_index, rx_buf, 4); 
-            server_requested_index = rx_index;
-            ESP_LOGW(TAG, "[🎯] Получен индекс синхронизации от смартфона: %d", server_requested_index);		
-            break; // Получили индекс синхронизации — выходим из цикла команд к передаче фоток!
+        // --- 5. ЗАЩИТА ОТ СКЛЕИВАНИЯ ИНДЕКСА С ТЕКСТОВОЙ КОМАНДОЙ ---
+        // Выполняется ПОСЛЕ всех текстовых команд (кроме OTA), чтобы забрать индекс с хвоста
+        if (!ota_ptr && rx_len > 8 && (uint8_t)rx_buf[rx_len - 1] == 0x00) {
+            memcpy(&server_requested_index, &rx_buf[rx_len - 4], 4);
+            ESP_LOGW(TAG, "[🎯] Вытащен склеенный индекс синхронизации: %d", server_requested_index);
+            break;
         }
 
-        // --- 4. ОБРАБОТКА КОМАНДЫ OTA (СТРОГО В КОНЦЕ!) ---
-        char *ota_ptr = strstr(rx_buf, "OTA:");
+        // --- 6. ОБРАБОТКА КОМАНДЫ OTA (СТРОГО В КОНЦЕ!) ---
         if (ota_ptr) {
             size_t ota_size = 0;
             if (sscanf(ota_ptr, "OTA:%d", &ota_size) == 1 && ota_size > 0) {
@@ -508,16 +524,15 @@ bool send_info()
                 send(sock, "READY", 5, 0);
                 vTaskDelay(pdMS_TO_TICKS(500)); 
                 
-                // Скачиваем прошивку в пассивный OTA-раздел флеш-памяти чипа
                 if (perform_tcp_ota(sock, ota_size)) { 
                     ESP_LOGW(TAG, "[🚀] Прошивка успешно принята! Перезапуск отложен до очистки SD.");
-                    ota_requested = true; // ВЗВОДИМ ФЛАГ ОБНОВЛЕНИЯ ПО
+                    ota_requested = true;
                     close(sock);
-                    break; // Красиво выходим из сетевого цикла
+                    break;
                 }
             }
         }
-    }
+    }    
     close(sock);
     return true;
 }
@@ -580,8 +595,7 @@ camera_fb_t *take_photo(void)
 
 	ESP_LOGW(TAG, "[*] Запуск безопасного цикла захвата кадра...");
 	int attempt = 0;
-	uint64_t total_elapsed_sec = (esp_timer_get_time() - session_start_us) / 1000000ULL;
-	while (total_elapsed_sec <= (sleep_interval_sec - 5)) {
+	while (get_total_awake_sec() <= (sleep_interval_sec - 5)) {
 		attempt++;
 
 		// === ШАГ 2: ЗАХВАТ КАДРА ===
@@ -606,7 +620,6 @@ camera_fb_t *take_photo(void)
 		}
 
 		ESP_LOGI(TAG, "--------------------------------------------------");
-		total_elapsed_sec = (esp_timer_get_time() - session_start_us) / 1000000ULL;
 	}
 	return NULL;
 }
@@ -782,8 +795,8 @@ bool save_photo_to_sd(camera_fb_t *fb, int index)
 
 void app_main(void) 
 {
-    session_start_us = esp_timer_get_time();
-	ESP_LOGW(TAG, "Begin time %lu", session_start_us);
+    boot_time_us = (int64_t)esp_log_timestamp() * 1000LL;
+	ESP_LOGW(TAG, "Begin time %lu", boot_time_us);
 
     hardware_errors_mask = 0; 
 
@@ -911,11 +924,10 @@ void app_main(void)
 				else {
 					bool mode_change = true;
 					for (int i = last_sent_index + 1; i <= boot_count; i++) {
-						uint64_t total_elapsed_sec = (esp_timer_get_time() - session_start_us) / 1000000ULL;
-						if (total_elapsed_sec >= (sleep_interval_sec - 5)) { 
+						if (get_total_awake_sec() >= (sleep_interval_sec - 5)) {
 							ESP_LOGE(TAG, "Динамический таймер прервал очередь сессии.");
 							mode_change = false;
-							break; 
+							break;
 						}
 
 						uint8_t *file_buf = NULL; size_t file_size = 0;
@@ -998,13 +1010,12 @@ void app_main(void)
     // до запуска FreeRTOS + 50000 мкс на уход в сон = 900000 мкс (0.90 сек)
     const int64_t boot_overhead_us = 900000LL; 
 
-    int64_t total_awake_us = esp_timer_get_time() + boot_overhead_us; 
-    int64_t target_us      = (int64_t)sleep_interval_sec * 1000000LL;
-    int64_t sleep_us       = target_us - total_awake_us;
+	// Добавляем 20 мс (20000 мкс) на сам процесс остановки ядра при вызове esp_deep_sleep_start()
+	int64_t total_awake_us = get_total_awake_us() + 20000LL;
+	int64_t target_us      = (int64_t)sleep_interval_sec * 1000000LL;
+	int64_t sleep_us       = target_us - total_awake_us;
 
-    if (sleep_us < 1000000LL) {
-        sleep_us = 1000000LL;
-    }
+	if (sleep_us < 1000000LL) sleep_us = 1000000LL;
 
     ESP_LOGW(TAG, "Бодрствовал: %.2f сек. Ухожу в глубокий сон на %.2f сек.", 
              (double)total_awake_us / 1000000.0, (double)sleep_us / 1000000.0);
