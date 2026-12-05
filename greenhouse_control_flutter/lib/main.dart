@@ -52,6 +52,7 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
   final GlobalKey _commandFieldKey = GlobalKey();
 
   String _boardTimeText = "Время платы: ";        
+  String _sdSpaceText = "SD-карта: ожидание данных...";
 
   @override
   void initState() {
@@ -138,25 +139,27 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
   }
 
   DateTime? _parseDateTimeFromFileName(String fileName) {
-    try {
-      // Наш формат имени: YYYYMMDD_HHMMSS_INDEX.jpg
-      // Пример: 20261101_153022_00001.jpg
-      if (fileName.length >= 15) {
-        final year = int.parse(fileName.substring(0, 4));
-        final month = int.parse(fileName.substring(4, 6));
-        final day = int.parse(fileName.substring(6, 8));
-        
-        final hour = int.parse(fileName.substring(9, 11));
-        final minute = int.parse(fileName.substring(11, 13));
-        final second = int.parse(fileName.substring(13, 15));
-        
-        return DateTime(year, month, day, hour, minute, second);
-      }
-    } catch (e) {
-      print("❌ [DATETIME_PARSER] Не удалось распарсить дату из имени файла: $e");
+  try {
+    // Если имя начинается с "img_", убираем этот префикс перед разбором даты
+    String cleanName = fileName.startsWith('img_') ? fileName.substring(4) : fileName;
+
+    // Теперь формат снова: YYYYMMDD_HHMMSS_INDEX.jpg
+    if (cleanName.length >= 15) {
+      final year = int.parse(cleanName.substring(0, 4));
+      final month = int.parse(cleanName.substring(4, 6));
+      final day = int.parse(cleanName.substring(6, 8));
+      
+      final hour = int.parse(cleanName.substring(9, 11));
+      final minute = int.parse(cleanName.substring(11, 13));
+      final second = int.parse(cleanName.substring(13, 15));
+      
+      return DateTime(year, month, day, hour, minute, second);
     }
-    return null;
+  } catch (e) {
+    print("❌ [DATETIME_PARSER] Не удалось распарсить дату из имени файла: $e");
   }
+  return null;
+}
 
   // Универсальный помощник: гарантированно дочитывает N байт из потока и удаляет их из буфера
   Future<Uint8List?> _readExactBytes(
@@ -215,6 +218,7 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
       final int imgSize     = header[1];
       final int batMv       = header[2];
       final int freeSpaceMb = header[3];
+      
 
       // =======================================================================
       // СЦЕНАРИЙ А: Холостой пинг (imgSize == 0)
@@ -230,7 +234,7 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
         final int boardTimeSec = extra[2];
 
         // Форматируем время платы в красивую строку ЧЧ:ММ:СС (и дату ДД.ММ)
-        final dt = DateTime.fromMillisecondsSinceEpoch(boardTimeSec * 1000, isUtc: true);
+        final dt = DateTime.fromMillisecondsSinceEpoch(boardTimeSec * 1000);
         String boardTimeStr = "${dt.day.toString().padLeft(2, '0')}.${dt.month.toString().padLeft(2, '0')} "
                               "${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}:${dt.second.toString().padLeft(2, '0')}";
 
@@ -255,6 +259,13 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
           _queueText = hardwareLog;
           _batteryText = batMv > 0 ? "Батарея: ${batV.toStringAsFixed(2)} V ($batPct%)" : "Батарея: USB";
           _statusText = freeSpaceMb > 0 ? "Карта: ${freeGb.toStringAsFixed(2)} ГБ свободно" : "Карта: Неисправна или Отформатирована";
+  if (freeSpaceMb > 0) {
+    _sdSpaceText = "💾 SD свободно: ${freeGb.toStringAsFixed(2)} ГБ ($freeSpaceMb МБ)";
+  } else {
+    // В mode=1 карта не монтируется, поэтому 0 МБ — это нормально для этого режима
+    _sdSpaceText = "💾 SD: не активна (или нет места)";
+  }
+          
           _totalFramesOnBoard = lastSavedFrameIndex;
           _localFramesCount = maxSavedIdx;
           if (boardIntervalSec > 0) _currentIntervalSec = boardIntervalSec;
@@ -266,11 +277,8 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
 
         // Приоритет №1: Время
         if (_syncTimeRequested) {
-          final now = DateTime.now();
-          // Прибавляем смещение часового пояса телефона (например, +3 часа для Москвы)
-          final localUnixSec = (now.millisecondsSinceEpoch + now.timeZoneOffset.inMilliseconds) ~/ 1000;
-          
-          client.add(Uint8List.fromList("TIME:$localUnixSec".codeUnits));
+          final unixSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+          client.add(Uint8List.fromList("TIME:$unixSec".codeUnits));
           await client.flush();
           _syncTimeRequested = false;
           commandSent = true;
@@ -480,6 +488,7 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
             
             Text(_queuedCommandsText),
             Text(_boardTimeText),
+            Text(_sdSpaceText),
             // =======================================================================
             // НАШ НОВЫЙ БЛОК: ИНДИКАТОР ОЧЕРЕДИ СКАЧИВАНИЯ КАДРОВ
             // =======================================================================

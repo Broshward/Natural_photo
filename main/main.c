@@ -7,6 +7,7 @@
 #include <dirent.h> // Нужен для работы с каталогами
 #include <sys/time.h>
 #include <time.h>
+#include <utime.h>
 
 #include "esp_vfs_fat.h"
 #include "driver/sdmmc_host.h"
@@ -55,7 +56,7 @@
 
 #define TARGET_PERIOD_SEC   600
 #define MOUNT_POINT         "/sdcard"
-#define FILE_PATTERN		"%s/photos/%04d%02d%02d_%02d%02d%02d_%05d.jpg"
+#define FILE_PATTERN		"%s/photos/img_%04d%02d%02d_%02d%02d%02d_%05d.jpg"
 
 #define DARK_THRESHOLD 200 
                           
@@ -102,6 +103,7 @@ static uint64_t boot_time_us = 0;
 static bool ota_requested = false; // Отложенный перезапуск после обновления ПО
 static bool photo_saved_this_boot = false; //Флаг того, что кадр был снят в этой сессии, а не когда либо раньше.
 static uint32_t sleep_interval_sec = TARGET_PERIOD_SEC;
+static bool sd_ok = false;
 
 static char g_dir_path[64]; // Сюда автоматически запишется "/sdcard/photos"
 static char g_file_ext[8];  // Сюда автоматически запишется ".jpg" (или ".raw")
@@ -214,6 +216,17 @@ void init_file_system_paths(void)
     }
 
     ESP_LOGW("FS_INIT", "[+] Пути успешно настроены! Папка: %s, Расширение: %s", g_dir_path, g_file_ext);
+}
+
+uint32_t get_sd_free_mb(void) {
+    if (!sd_ok) return 0; // Если карта не смонтирована (например, в mode=1), возвращаем 0
+    
+    uint64_t total_bytes = 0;
+    uint64_t free_bytes = 0;
+    if (esp_vfs_fat_info(MOUNT_POINT, &total_bytes, &free_bytes) == ESP_OK) {
+        return (uint32_t)(free_bytes / (1024ULL * 1024ULL)); // Переводим байты в МБ
+    }
+    return 0;
 }
 
 // --- БЛОК 2: СЕТЕВОЙ СТЭК ---
@@ -411,7 +424,7 @@ bool send_info()
     if (sock < 0) return false;
 
     uint32_t bat_mv = read_battery_millivolts();
-    uint32_t free_mb = global_card_handle ? get_sd_free_space_mb() : 0;
+    uint32_t free_mb = get_sd_free_mb();
 
 	time_t now;
 	time(&now);
@@ -481,9 +494,9 @@ bool send_info()
                 ESP_LOGW("RTC_SYNC", "[⏰] Ручная корректировка времени выполнена: %s", time_str);
 
                 if (photo_saved_this_boot && last_captured_index > 0) {
-                    char old_path[64];
+                    char old_path[128];
                     if (find_file_by_index(last_captured_index, old_path, sizeof(old_path))) {
-                        char new_path[64];
+                        char new_path[128];
                         snprintf(new_path, sizeof(new_path), FILE_PATTERN, 
                                  MOUNT_POINT,
                                  (timeinfo.tm_year + 1900), (timeinfo.tm_mon + 1), timeinfo.tm_mday,
@@ -768,7 +781,7 @@ bool save_photo_to_sd(camera_fb_t *fb, int index)
     time(&now);
     localtime_r(&now, &timeinfo);
 
-    char file_path[64];
+    char file_path[128];
     // 2. Собираем имя по новому паттерну: путь, дата, время, индекс
     snprintf(file_path, sizeof(file_path), FILE_PATTERN, 
              MOUNT_POINT,
@@ -789,6 +802,24 @@ bool save_photo_to_sd(camera_fb_t *fb, int index)
     
     size_t written = fwrite(fb->buf, 1, fb->len, f);
     fclose(f);
+
+    // 3. Корректируем системную дату создания/изменения файла в таблице FAT32,
+    // чтобы компенсировать двойной сдвиг часового пояса (+3 часа)
+    time_t raw_now;
+    time(&raw_now);
+    
+    // Вычисляем разницу между локальным временем и UTC на плате (для MSK-3 это +10800 сек)
+    struct tm utc_tm, loc_tm;
+    gmtime_r(&raw_now, &utc_tm);
+    localtime_r(&raw_now, &loc_tm);
+    time_t tz_offset = mktime(&loc_tm) - mktime(&utc_tm);
+
+    struct utimbuf new_times;
+    new_times.actime  = raw_now - tz_offset; // Время доступа
+    new_times.modtime = raw_now - tz_offset; // Время модификации (отображается в проводнике)
+    
+    utime(file_path, &new_times);
+
     
     return (written == fb->len);
 }
@@ -796,7 +827,11 @@ bool save_photo_to_sd(camera_fb_t *fb, int index)
 void app_main(void) 
 {
     boot_time_us = (int64_t)esp_log_timestamp() * 1000LL;
-	ESP_LOGW(TAG, "Begin time %lu", boot_time_us);
+    ESP_LOGW(TAG, "Begin time %lld us", boot_time_us);	
+	//
+	// Устанавливаем часовой пояс UTC+3 (в формате POSIX знак инвертирован: -3 означает UTC+3)
+	setenv("TZ", "MSK-3", 1);
+	tzset();
 
     hardware_errors_mask = 0; 
 
@@ -848,7 +883,7 @@ void app_main(void)
 	}
 
     // 2. Инициализируем SD-карту 
-	bool sd_ok = false;
+	sd_ok = false;
 	if (mode==0 || mode == 2 || mode == 3) {
 	    esp_err_t sd_status = init_sd_card(&global_card_handle);
 		if (sd_status == ESP_OK) {
@@ -931,7 +966,7 @@ void app_main(void)
 						}
 
 						uint8_t *file_buf = NULL; size_t file_size = 0;
-						char file_path[64]; 
+						char file_path[128]; 
 
 						if (sd_ok && !(hardware_errors_mask & 0x04)) {
 							struct stat st;
