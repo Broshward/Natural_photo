@@ -172,9 +172,9 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
 
   String get _queuedCommandsText {
     List<String> queue = [];
-    if (_syncTimeRequested) queue.add("SET_TIME");
-    if (_newIntervalSeconds != null) queue.add("INT:$_newIntervalSeconds");
-    if (_formatRequested) queue.add("FORMAT_SD");
+    if (_syncTimeRequested) queue.add("TIME");
+    if (_newIntervalSeconds != null) queue.add("INT $_newIntervalSeconds");
+    if (_formatRequested) queue.add("FORMAT");
     if (_otaMode) queue.add("OTA");
     
     return queue.isEmpty ? "Очередь команд: пусто" : "Ждут отправки: ${queue.join(', ')}";
@@ -408,45 +408,42 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
   }
 
   void _sendManualCommand(String command) {
-    final upperCmd = command.toUpperCase();
+    final upperCmd = command.trim().toUpperCase();
 
-    // Проверяем команду на соответствие нашему списку
-    if (upperCmd == 'SET_TIME') {
+    if (upperCmd == 'TIME' || upperCmd == 'SET_TIME') {
       setState(() {
         _syncTimeRequested = true;
-        _statusText = "⏰ Команда SET_TIME отложена до подключения платы...";
+        _statusText = "⏰ Команда TIME отложена до подключения...";
       });
-      print("⏰ [FLUTTER] Флаг синхронизации времени взведен.");
-    } else if (upperCmd == 'FORMAT_SD') {
+    } else if (upperCmd == 'FORMAT' || upperCmd == 'FORMAT_SD') {
       setState(() { 
         _formatRequested = true; 
-        _statusText = "💾 Команда FORMAT_SD отложена до подключения платы...";
+        _statusText = "💾 Команда FORMAT отложена до подключения...";
       });
-      print("💾 [FLUTTER] Флаг форматирования SD взведен.");
     } else if (upperCmd == 'OTA') {
       setState(() { 
         _otaMode = true; 
-        _statusText = "🚀 Режим OTA отложен до подключения платы...";
+        _statusText = "🚀 Режим OTA отложен до подключения...";
       });
-      print("🚀 [FLUTTER] Режим OTA взведен.");
-    } else if (upperCmd.startsWith('INT:')) {
-      final val = int.tryParse(upperCmd.substring(4));
-      if (val != null && val >= 5 && val <= 604800) {
+    } else if (upperCmd.startsWith('INT ') || upperCmd.startsWith('INT:')) {
+      // Вырезаем всё после "INT " (или "INT:") и убираем лишние пробелы
+      final rawVal = upperCmd.substring(4).trim();
+      final val = int.tryParse(rawVal);
+      
+      if (val != null && val >= 15 && val <= 604800) {
         setState(() {
           _newIntervalSeconds = val;
           _statusText = "⏱️ Интервал $val сек. отложен до подключения...";
         });
       } else {
         setState(() {
-          _statusText = "❌ Ошибка: укажите от 5 до 604800 сек (пример: INT:600)";
+          _statusText = "❌ Ошибка: укажите от 15 до 604800 сек (пример: int 30)";
         });
       }
     } else {
-      // ЕСЛИ КОМАНДА НЕ РАСПОЗНАНА:
       setState(() {
         _statusText = "❌ Ошибка: Неизвестная команда '$command'!";
       });
-      print("⚠️ [FLUTTER] Попытка ввода неверной команды: $command");
     }
   }
 
@@ -531,16 +528,16 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
                             content: const SingleChildScrollView(
                               child: ListBody(
                                 children: [
-                                  Text('SET_TIME', style: TextStyle(fontWeight: FontWeight.bold)),
+                                  Text('time', style: TextStyle(fontWeight: FontWeight.bold)),
                                   Text('Синхронизировать часы платы со смартфоном\n'),
                                   
-                                  Text('INT:<секунды>', style: TextStyle(fontWeight: FontWeight.bold)),
-                                  Text('Интервал съёмки (от 15 до 604800 сек.)\n'),
+                                  Text('int <секунды>', style: TextStyle(fontWeight: FontWeight.bold)),
+                                  Text('Интервал съёмки (пример: int 30)\n'),
                                   
-                                  Text('FORMAT_SD', style: TextStyle(fontWeight: FontWeight.bold, color: Colors.red)),
+                                  Text('format', style: TextStyle(fontWeight: FontWeight.bold, color: Colors.red)),
                                   Text('Полная очистка SD-карты теплицы\n'),
                                   
-                                  Text('OTA', style: TextStyle(fontWeight: FontWeight.bold, color: Colors.orange)),
+                                  Text('ota', style: TextStyle(fontWeight: FontWeight.bold, color: Colors.orange)),
                                   Text('Обновить прошивку из файла firmware.bin'),
                                 ],
                               ),
