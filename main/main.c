@@ -108,6 +108,36 @@ static bool sd_ok = false;
 static char g_dir_path[64]; // Сюда автоматически запишется "/sdcard/photos"
 static char g_file_ext[8];  // Сюда автоматически запишется ".jpg" (или ".raw")
 
+// Счётчик пробуждений в RTC-памяти (увеличивается на 1 при каждом выходе из сна)
+RTC_DATA_ATTR static uint32_t rtc_boot_id = 0;
+static bool log_enabled = false;
+static bool get_log_requested = false;
+
+// Структура одной строки CSV-лога за текущий сеанс
+typedef struct {
+    uint32_t    boot_id;
+    char        timestamp[24];
+    char        target_file[64];
+    const char *wakeup_cause;  // Просто указатель (4 байта) вместо массива!
+    int         max_luma;
+    int         avg_luma;
+    int         aec_gain;
+    int         aec_value;
+    const char *status;        // И статус тоже можно сделать указателем!
+    int         vbat_mv;
+} session_log_t;
+
+// Инициализируем дефолтными значениями на старте пробуждения
+static session_log_t current_log = {
+    .target_file = "-",
+    .wakeup_cause = "UNKNOWN",
+    .max_luma = -1,
+    .avg_luma = -1,
+    .aec_gain = -1,
+    .aec_value = -1,
+    .status = "INIT",
+    .vbat_mv = 0
+};
 
 #if ESP_CAMERA_SUPPORTED
 static camera_config_t camera_config = {
@@ -144,13 +174,59 @@ static camera_config_t camera_config = {
 };
 
 // Возвращает точное полное время бодрствования чипа в микросекундах
-static inline int64_t get_total_awake_us(void) {
+static inline int64_t get_total_awake_us(void) 
+{
     return esp_timer_get_time() + boot_time_us;
 }
 
 // Возвращает точное полное время бодрствования в секундах
-static inline uint64_t get_total_awake_sec(void) {
+static inline uint64_t get_total_awake_sec(void) 
+{
     return get_total_awake_us() / 1000000ULL;
+}
+
+void write_csv_log_to_sd(void) 
+{
+    if (!sd_ok || !log_enabled) return; // Если логи отключены — сразу выходим	
+
+    const char *csv_path = MOUNT_POINT "/telemetry.csv";
+    
+    // Проверяем, существует ли уже файл, чтобы решить, нужно ли писать шапку
+    struct stat st;
+    bool need_header = (stat(csv_path, &st) != 0);
+
+    FILE *f = fopen(csv_path, "a");
+    if (!f) {
+        ESP_LOGE(TAG, "[-] Не удалось открыть %s для записи лога!", csv_path);
+        return;
+    }
+
+    if (need_header) {
+        fprintf(f, "boot_id,timestamp,target_file,wakeup_cause,max_luma,avg_luma,aec_gain,aec_value,status,vbat_mv\n");
+    }
+
+    // Формируем актуальную временную метку на момент записи
+    time_t now;
+    struct tm timeinfo;
+    time(&now);
+    localtime_r(&now, &timeinfo);
+	strftime(current_log.timestamp, sizeof(current_log.timestamp), "%Y-%m-%d %H:%M:%S", &timeinfo);
+
+    // Пишем одну компактную строку в CSV
+    fprintf(f, "%lu,%s,%s,%s,%d,%d,%d,%d,%s,%d\n",
+            current_log.boot_id,
+            current_log.timestamp,
+            current_log.target_file,
+            current_log.wakeup_cause,
+            current_log.max_luma,
+            current_log.avg_luma,
+            current_log.aec_gain,
+            current_log.aec_value,
+            current_log.status,
+            current_log.vbat_mv);
+
+    fclose(f);
+    ESP_LOGI(TAG, "[📊] Строка телеметрии записана в telemetry.csv (status=%s)", current_log.status);
 }
 
 static esp_err_t init_camera(void)
@@ -418,12 +494,35 @@ void save_sleep_interval_sec(uint32_t new_interval)
     }
 }
 
+// Читаем настройку логирования (по умолчанию true — включено)
+bool load_log_enabled(void) {
+    nvs_handle_t my_handle;
+    uint8_t enabled = 1; 
+    if (nvs_open("storage", NVS_READONLY, &my_handle) == ESP_OK) {
+        nvs_get_u8(my_handle, "log_en", &enabled);
+        nvs_close(my_handle);
+    }
+    return (enabled != 0);
+}
+
+// Сохраняем настройку во флеш-память
+void save_log_enabled(bool enabled) {
+    nvs_handle_t my_handle;
+    if (nvs_open("storage", NVS_READWRITE, &my_handle) == ESP_OK) {
+        nvs_set_u8(my_handle, "log_en", enabled ? 1 : 0);
+        nvs_commit(my_handle);
+        nvs_close(my_handle);
+        ESP_LOGW("NVS_CFG", "[💾] Логирование в CSV %s (сохранено в NVS)", enabled ? "ВКЛЮЧЕНО" : "ОТКЛЮЧЕНО");
+    }
+}
+
 bool send_info() 
 {
     int sock = create_connected_socket();
     if (sock < 0) return false;
 
     uint32_t bat_mv = read_battery_millivolts();
+	current_log.vbat_mv = bat_mv;
     uint32_t free_mb = get_sd_free_mb();
 
 	time_t now;
@@ -467,6 +566,20 @@ bool send_info()
         char *int_ptr  = strstr(rx_buf, "INT:");
         char *time_ptr = strstr(rx_buf, "TIME:");
         char *ota_ptr  = strstr(rx_buf, "OTA:");
+		char *log_ptr = strstr(rx_buf, "LOG:");
+
+        if (strstr(rx_buf, "GET_LOG") != NULL) {
+            ESP_LOGW(TAG, "[📊] Запрос скачивания telemetry.csv принят!");
+            get_log_requested = true;
+        }
+		
+		if (log_ptr) {
+			int state = -1;
+			if (sscanf(log_ptr, "LOG:%d", &state) == 1 && (state == 0 || state == 1)) {
+				log_enabled = (state == 1);
+				save_log_enabled(log_enabled);
+			}
+		}
 
         // --- 2. ОБРАБОТКА КОМАНДЫ ИЗМЕНЕНИЯ ИНТЕРВАЛА СЪЕМКИ --- 
         if (int_ptr) {
@@ -622,10 +735,13 @@ camera_fb_t *take_photo(void)
 				return pic;
 			}
 		} else {
-			ESP_LOGI(TAG, "[SUCCESS] Picture taken! Its size was: %zu bytes", pic->len);
-			
 			// ПРИНУДИТЕЛЬНО ТУШИМ КАМЕРУ ПОСЛЕ ЦИКЛА
 			shutdown_greenhouse_camera();
+
+			ESP_LOGI(TAG, "[SUCCESS] Picture taken! Its size was: %zu bytes", pic->len);
+			current_log.aec_gain  = s->status.agc_gain;
+			current_log.aec_value = s->status.aec_value;
+
 			ESP_LOGI(TAG, "[+] Камера полностью обесточена. Переходим к сетевым задачам.");
 
 			ESP_LOGW(TAG, "[SUCCESS] Валидный кадр захвачен на попытке №%d! Размер: %d байт", attempt, pic->len);
@@ -760,7 +876,11 @@ bool is_jpeg_frame_too_dark(uint8_t *jpeg_buf, size_t jpeg_len)
     ESP_LOGI(TAG, "Тест яркости -> Минимальная: %d | Средняя: %d | Максимальная: %d", 
              min_brightness, avg_brightness, max_brightness);
 
-    // 6. Логическое решение по-прежнему зависит ТОЛЬКО от максимальной яркости
+	// 5.5 Лог
+	current_log.max_luma = max_brightness;
+	current_log.avg_luma = avg_brightness;
+    
+	// 6. Логическое решение по-прежнему зависит ТОЛЬКО от максимальной яркости
     if (max_brightness < DARK_THRESHOLD) {
         ESP_LOGW(TAG, "greenhouse_cam: Наступила ночь! (Максимум %d < Порога %d)", 
                  max_brightness, DARK_THRESHOLD);
@@ -820,6 +940,11 @@ bool save_photo_to_sd(camera_fb_t *fb, int index)
     
     utime(file_path, &new_times);
 
+	// Сохраняем только имя файла без "/sdcard/photos/" (например, сдвигаем указатель)
+	const char *fname = strrchr(file_path, '/');
+	if (fname) {
+		strcpy(current_log.target_file, fname + 1);
+	}
     
     return (written == fb->len);
 }
@@ -828,7 +953,10 @@ void app_main(void)
 {
     boot_time_us = (int64_t)esp_log_timestamp() * 1000LL;
     ESP_LOGW(TAG, "Begin time %lld us", boot_time_us);	
-	//
+
+	rtc_boot_id++;
+	current_log.boot_id = rtc_boot_id;
+
 	// Устанавливаем часовой пояс UTC+3 (в формате POSIX знак инвертирован: -3 означает UTC+3)
 	setenv("TZ", "MSK-3", 1);
 	tzset();
@@ -847,6 +975,8 @@ void app_main(void)
 
 	sleep_interval_sec = load_sleep_interval_sec();
 	ESP_LOGI(TAG, "Текущий интервал просыпания: %lu сек.", sleep_interval_sec);
+
+	log_enabled = load_log_enabled();
 
 	init_file_system_paths(); //Файловые пути и паттерны
 
@@ -875,6 +1005,14 @@ void app_main(void)
         }
     }
 	ESP_LOGW(TAG, "The mode is %d", mode);
+	if (mode == 3)      current_log.wakeup_cause = "MODE3_ALL";
+	else if (mode == 0) current_log.wakeup_cause = "MODE0_PHOTO_SD";
+	else if (mode == 1) current_log.wakeup_cause = "MODE1_PREVIEW";
+	else if (mode == 2) {
+		current_log.wakeup_cause = "MODE2_DOWNLOAD";
+		current_log.status = "SYNC_ONLY";
+		} 
+	else  current_log.wakeup_cause = "POWERON";
 
 	// 1. Снимаем плановый кадр во временный буфер
 	camera_fb_t *fb = NULL;
@@ -901,6 +1039,7 @@ void app_main(void)
 	        if (!(hardware_errors_mask & 0x02) && fb && fb->buf && fb->len > 0 && !is_jpeg_frame_too_dark(fb->buf, fb->len)) {
 	            if (save_photo_to_sd(fb, boot_count)) {
 					ESP_LOGI(TAG, "Фото записано на сд-карту");
+					current_log.status = "OK";
 					photo_saved_this_boot = true; // Помечаем, что этот кадр свежий (сделан сейчас)
 					rtc_saved_file_index = boot_count; 
 	            } else {
@@ -909,10 +1048,12 @@ void app_main(void)
 				}
 	        }
 			else {
+				current_log.status = "ERR_CAM";
 				ESP_LOGE(TAG, "Error hardware mask: %x", hardware_errors_mask);
 				if (fb && fb->buf && fb->len > 0) {
 					ESP_LOGE(TAG, "fb->buf = %p, fb->len = %d", fb->buf, fb->len);
 					if (is_jpeg_frame_too_dark(fb->buf, fb->len)) {
+						current_log.status = "SKIP_DARK";
 						ESP_LOGE(TAG, "jpeg frame too dark!");
 					}
 				}
@@ -1001,6 +1142,41 @@ void app_main(void)
 					if (mode_change) mode = 0;
 				}
 			}
+			
+			if (get_log_requested) {
+				ESP_LOGW(TAG, "Отправка логов!");
+
+				get_log_requested = false;
+				
+				// Если карта ещё не примонтирована (например, в mode=1), монтируем её
+				if (!sd_ok && init_sd_card(&global_card_handle) == ESP_OK) {
+					sd_ok = true;
+				}
+				ESP_LOGW(TAG, "Карта смонтирована");
+
+				if (sd_ok) {
+					const char *csv_path = MOUNT_POINT "/telemetry.csv";
+					struct stat st;
+					if (stat(csv_path, &st) == 0 && st.st_size > 0) {
+						uint8_t *csv_buf = heap_caps_malloc(st.st_size, MALLOC_CAP_SPIRAM);
+						if (csv_buf) {
+							FILE *f = fopen(csv_path, "rb");
+							if (f) {
+								fread(csv_buf, 1, st.st_size, f);
+								fclose(f);
+							}
+							// Отправляем с индексом 0 (как live_preview), чтобы не сбить счётчик фото!
+							if (send_file(csv_buf, st.st_size, 0, csv_path)) {
+								ESP_LOGW(TAG, "[+] Файл telemetry.csv успешно отправлен на смартфон!");
+							}
+							heap_caps_free(csv_buf);
+						}
+					} else {
+						ESP_LOGW(TAG, "[-] Файл telemetry.csv пуст или ещё не создан.");
+					}
+				}
+			}
+
 			esp_wifi_stop();
 		}
 	}
@@ -1012,6 +1188,11 @@ void app_main(void)
 		esp_camera_deinit(); 		
 	}	
 	
+	if (sd_ok && global_card_handle) {
+		write_csv_log_to_sd(); // Пишем строку в telemetry.csv
+		esp_vfs_fat_sdcard_unmount(MOUNT_POINT, global_card_handle);
+	}
+
 	if (format_requested) { 
 		format_requested = false; 
 		if (!sd_ok) {

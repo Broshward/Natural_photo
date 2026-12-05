@@ -53,6 +53,8 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
 
   String _boardTimeText = "Время платы: ";        
   String _sdSpaceText = "SD-карта: ожидание данных...";
+  bool? _newLogState; // true = включить лог, false = выключить, null = не менять  
+  bool _getLogRequested = false;
 
   @override
   void initState() {
@@ -178,6 +180,8 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
     if (_syncTimeRequested) queue.add("TIME");
     if (_newIntervalSeconds != null) queue.add("INT $_newIntervalSeconds");
     if (_formatRequested) queue.add("FORMAT");
+    if (_newLogState != null) queue.add(_newLogState! ? "log on" : "log off");
+    if (_getLogRequested) queue.add("GET_LOG");
     if (_otaMode) queue.add("OTA");
     
     return queue.isEmpty ? "Очередь команд: пусто" : "Ждут отправки: ${queue.join(', ')}";
@@ -259,12 +263,12 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
           _queueText = hardwareLog;
           _batteryText = batMv > 0 ? "Батарея: ${batV.toStringAsFixed(2)} V ($batPct%)" : "Батарея: USB";
           _statusText = freeSpaceMb > 0 ? "Карта: ${freeGb.toStringAsFixed(2)} ГБ свободно" : "Карта: Неисправна или Отформатирована";
-  if (freeSpaceMb > 0) {
-    _sdSpaceText = "💾 SD свободно: ${freeGb.toStringAsFixed(2)} ГБ ($freeSpaceMb МБ)";
-  } else {
-    // В mode=1 карта не монтируется, поэтому 0 МБ — это нормально для этого режима
-    _sdSpaceText = "💾 SD: не активна (или нет места)";
-  }
+          if (freeSpaceMb > 0) {
+            _sdSpaceText = "💾 SD свободно: ${freeGb.toStringAsFixed(2)} ГБ ($freeSpaceMb МБ)";
+          } else {
+            // В mode=1 карта не монтируется, поэтому 0 МБ — это нормально для этого режима
+            _sdSpaceText = "💾 SD: не активна (или нет места)";
+          }
           
           _totalFramesOnBoard = lastSavedFrameIndex;
           _localFramesCount = maxSavedIdx;
@@ -308,6 +312,26 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
           });
           
           commandSent = true;
+          await Future.delayed(const Duration(milliseconds: 50));
+        }
+
+        // Приоритет №2.6: Включение и выключения логированиВключение и выключения логирования
+        if (_newLogState != null) {
+          final int flag = _newLogState! ? 1 : 0;
+          client.add(Uint8List.fromList("LOG:$flag".codeUnits));
+          await client.flush();
+          _newLogState = null;
+          commandSent = true;
+          await Future.delayed(const Duration(milliseconds: 50));
+        }
+
+        // Приоритет №2.7: Запрос логов
+        if (_getLogRequested) {
+          client.add(Uint8List.fromList("GET_LOG".codeUnits));
+          await client.flush();
+          _getLogRequested = false;
+          commandSent = true;
+          print("📊 [FLUTTER] Отправлен запрос скачивания лога");
           await Future.delayed(const Duration(milliseconds: 50));
         }
 
@@ -395,9 +419,14 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
 
       // 4. Обновляем интерфейс приложения
       setState(() {
-        _jpegBytes = jpegBytes;
-        _statusText = "Скачан кадр: $originalFileName";
-        _localFramesCount = imgIndex;
+        if (originalFileName.endsWith('.csv')) {
+          _statusText = "📊 Лог сохранён: greenhouse_archive/$originalFileName";
+        } else {
+          _jpegBytes = jpegBytes;
+          _statusText = "Скачан кадр: $originalFileName";
+          if (imgIndex > 0) _localFramesCount = imgIndex; // Заодно защищаем счётчик от live_preview (0)!
+        }
+        
       });
 
       // 5. Отправляем плате подтверждение ACK по индексу кадра
@@ -428,6 +457,11 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
         _formatRequested = true; 
         _statusText = "💾 Команда FORMAT отложена до подключения...";
       });
+    } else if (upperCmd == 'GET_LOG' || upperCmd == 'GETLOG') {
+      setState(() {
+        _getLogRequested = true;
+        _statusText = "📊 Скачивание telemetry.csv отложено до подключения...";
+      });
     } else if (upperCmd == 'OTA') {
       setState(() { 
         _otaMode = true; 
@@ -446,6 +480,23 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
       } else {
         setState(() {
           _statusText = "❌ Ошибка: укажите от 15 до 604800 сек (пример: int 30)";
+        });
+      }
+    } else if (upperCmd.startsWith('LOG ')) {
+      final arg = upperCmd.substring(4).trim();
+      if (arg == 'ON' || arg == '1') {
+        setState(() {
+          _newLogState = true;
+          _statusText = "📊 Включение CSV-лога отложено до подключения...";
+        });
+      } else if (arg == 'OFF' || arg == '0') {
+        setState(() {
+          _newLogState = false;
+          _statusText = "📊 Отключение CSV-лога отложено до подключения...";
+        });
+      } else {
+        setState(() {
+          _statusText = "❌ Ошибка: используйте 'log on' или 'log off'";
         });
       }
     } else {
@@ -489,6 +540,7 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
             Text(_queuedCommandsText),
             Text(_boardTimeText),
             Text(_sdSpaceText),
+
             // =======================================================================
             // НАШ НОВЫЙ БЛОК: ИНДИКАТОР ОЧЕРЕДИ СКАЧИВАНИЯ КАДРОВ
             // =======================================================================
@@ -519,6 +571,20 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
             ),
             // =======================================================================
 
+            ElevatedButton.icon(
+              icon: const Icon(Icons.analytics_outlined),
+              label: Text(_getLogRequested ? "Лог в очереди..." : "Скачать telemetry.csv"),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _getLogRequested ? Colors.orange.shade100 : null,
+              ),
+              onPressed: () {
+                setState(() {
+                  _getLogRequested = true;
+                  _statusText = "📊 Скачивание telemetry.csv отложено до подключения...";
+                });
+              },
+            ),
+
             Padding(
               padding: const EdgeInsets.all(8.0),
               child: Row(
@@ -542,6 +608,12 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
                                   
                                   Text('int <секунды>', style: TextStyle(fontWeight: FontWeight.bold)),
                                   Text('Интервал съёмки (пример: int 30)\n'),
+
+                                  Text('log <on|off>', style: TextStyle(fontWeight: FontWeight.bold)),
+                                  Text('Включить или отключить запись telemetry.csv\n'),
+                                  
+                                  Text('get_log', style: TextStyle(fontWeight: FontWeight.bold)),
+                                  Text('Загрузить telemetry.csv\n'),
                                   
                                   Text('format', style: TextStyle(fontWeight: FontWeight.bold, color: Colors.red)),
                                   Text('Полная очистка SD-карты теплицы\n'),
