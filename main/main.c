@@ -108,6 +108,9 @@ static bool sd_ok = false;
 static char g_dir_path[64]; // Сюда автоматически запишется "/sdcard/photos"
 static char g_file_ext[8];  // Сюда автоматически запишется ".jpg" (или ".raw")
 
+// Текущий порог яркости (по умолчанию берётся из макроса DARK_THRESHOLD = 200)
+static uint8_t current_dark_threshold = DARK_THRESHOLD;
+
 // Счётчик пробуждений в RTC-памяти (увеличивается на 1 при каждом выходе из сна)
 RTC_DATA_ATTR static uint32_t rtc_boot_id = 0;
 static bool log_enabled = false;
@@ -294,17 +297,6 @@ void init_file_system_paths(void)
     ESP_LOGW("FS_INIT", "[+] Пути успешно настроены! Папка: %s, Расширение: %s", g_dir_path, g_file_ext);
 }
 
-uint32_t get_sd_free_mb(void) {
-    if (!sd_ok) return 0; // Если карта не смонтирована (например, в mode=1), возвращаем 0
-    
-    uint64_t total_bytes = 0;
-    uint64_t free_bytes = 0;
-    if (esp_vfs_fat_info(MOUNT_POINT, &total_bytes, &free_bytes) == ESP_OK) {
-        return (uint32_t)(free_bytes / (1024ULL * 1024ULL)); // Переводим байты в МБ
-    }
-    return 0;
-}
-
 // --- БЛОК 2: СЕТЕВОЙ СТЭК ---
 static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data) 
 {
@@ -378,7 +370,8 @@ static void maybe_init_autofocus(void)
 #endif
 
 // Функция чтения 8-битного регистра камеры через шину SCCB (I2C)
-uint8_t read_sensor_reg(uint16_t reg) {
+uint8_t read_sensor_reg(uint16_t reg) 
+{
     // Получаем указатель на внутренний SCCB-драйвер esp-camera
     sensor_t *s = esp_camera_sensor_get();
     if (!s) return 0;
@@ -388,7 +381,8 @@ uint8_t read_sensor_reg(uint16_t reg) {
     return s->get_reg(s, reg, 0xFF); 
 }
 
-static int write_sensor_reg(uint16_t reg, uint8_t val) {
+static int write_sensor_reg(uint16_t reg, uint8_t val) 
+{
     sensor_t *s = esp_camera_sensor_get();
     if (!s) return -1;
     // Вызываем скрытый метод прямой записи в I2C шину датчика
@@ -413,12 +407,17 @@ static esp_err_t init_sd_card(sdmmc_card_t** out_card)
     return esp_vfs_fat_sdmmc_mount(MOUNT_POINT, &host, &slot_config, &mount_config, out_card);
 }
 
-uint32_t get_sd_free_space_mb(void) 
-{
-    FATFS *fs; DWORD fre_clust;
-    if (f_getfree("0:", &fre_clust, &fs) != FR_OK) return 0;
-    return (fre_clust * fs->csize) / 2048;
+uint32_t get_sd_free_mb(void) {
+    if (!sd_ok) return 0; // Если карта не смонтирована (например, в mode=1), возвращаем 0
+    
+    uint64_t total_bytes = 0;
+    uint64_t free_bytes = 0;
+    if (esp_vfs_fat_info(MOUNT_POINT, &total_bytes, &free_bytes) == ESP_OK) {
+        return (uint32_t)(free_bytes / (1024ULL * 1024ULL)); // Переводим байты в МБ
+    }
+    return 0;
 }
+
 
 void format_sd_card(void) {
     ESP_LOGW(TAG, "Низкоуровневая очистка SD...");
@@ -516,6 +515,28 @@ void save_log_enabled(bool enabled) {
     }
 }
 
+// Читаем порог темноты из NVS
+uint8_t load_dark_threshold(void) {
+    nvs_handle_t my_handle;
+    uint8_t val = DARK_THRESHOLD;
+    if (nvs_open("storage", NVS_READONLY, &my_handle) == ESP_OK) {
+        nvs_get_u8(my_handle, "dark_thr", &val);
+        nvs_close(my_handle);
+    }
+    return val;
+}
+
+// Сохраняем новый порог темноты во флеш-память
+void save_dark_threshold(uint8_t new_val) {
+    nvs_handle_t my_handle;
+    if (nvs_open("storage", NVS_READWRITE, &my_handle) == ESP_OK) {
+        nvs_set_u8(my_handle, "dark_thr", new_val);
+        nvs_commit(my_handle);
+        nvs_close(my_handle);
+        ESP_LOGW("NVS_CFG", "[💾] Новый порог темноты (%u) сохранён в NVS!", new_val);
+    }
+}
+
 bool send_info() 
 {
     int sock = create_connected_socket();
@@ -529,14 +550,15 @@ bool send_info()
 	time(&now);
 	
     // Пункт №3: Передаем hardware_errors_mask вместо индекса кадра в холостом пинге!
-    uint32_t header[7] = { 
+    uint32_t header[8] = { 
 		hardware_errors_mask,   // [0] маска аппаратных ошибок
 		0,                      // [1] зарезервировано
 		bat_mv,				    // [2] напряжение батареи (или ваш текущий параметр)
 		free_mb,			    // [3] свободное место на флешке
 		sleep_interval_sec,      // [5] текущий интервал сна в секундах!
 		rtc_saved_file_index,	// [4] всего кадров на флешке
-		(uint32_t)now			// [6] Время на плате.
+		(uint32_t)now,			// [6] Время на плате.
+		(uint32_t)current_dark_threshold // [7] текущий порог темноты (0..255)
 	};
     if (send(sock, header, sizeof(header), 0) < 0) { close(sock); return false; }
 
@@ -567,10 +589,21 @@ bool send_info()
         char *time_ptr = strstr(rx_buf, "TIME:");
         char *ota_ptr  = strstr(rx_buf, "OTA:");
 		char *log_ptr = strstr(rx_buf, "LOG:");
+		char *dark_ptr = strstr(rx_buf, "DARK:");
 
         if (strstr(rx_buf, "GET_LOG") != NULL) {
             ESP_LOGW(TAG, "[📊] Запрос скачивания telemetry.csv принят!");
             get_log_requested = true;
+        }
+
+        if (dark_ptr) {
+            int new_thr = -1;
+            if (sscanf(dark_ptr, "DARK:%d", &new_thr) == 1 && new_thr >= 0 && new_thr <= 255) {
+                current_dark_threshold = (uint8_t)new_thr;
+                save_dark_threshold(current_dark_threshold);
+            } else {
+                ESP_LOGE("NVS_CFG", "[-] Некорректный порог яркости! Допустимо от 0 до 255.");
+            }
         }
 		
 		if (log_ptr) {
@@ -881,7 +914,7 @@ bool is_jpeg_frame_too_dark(uint8_t *jpeg_buf, size_t jpeg_len)
 	current_log.avg_luma = avg_brightness;
     
 	// 6. Логическое решение по-прежнему зависит ТОЛЬКО от максимальной яркости
-    if (max_brightness < DARK_THRESHOLD) {
+	if (max_brightness < current_dark_threshold) {
         ESP_LOGW(TAG, "greenhouse_cam: Наступила ночь! (Максимум %d < Порога %d)", 
                  max_brightness, DARK_THRESHOLD);
         return true; // Темно (ночь)
@@ -977,6 +1010,9 @@ void app_main(void)
 	ESP_LOGI(TAG, "Текущий интервал просыпания: %lu сек.", sleep_interval_sec);
 
 	log_enabled = load_log_enabled();
+
+	current_dark_threshold = load_dark_threshold();
+	ESP_LOGI(TAG, "Текущий порог темноты (max_luma): %u", current_dark_threshold);	
 
 	init_file_system_paths(); //Файловые пути и паттерны
 
@@ -1151,8 +1187,8 @@ void app_main(void)
 				// Если карта ещё не примонтирована (например, в mode=1), монтируем её
 				if (!sd_ok && init_sd_card(&global_card_handle) == ESP_OK) {
 					sd_ok = true;
+					ESP_LOGW(TAG, "Карта смонтирована");
 				}
-				ESP_LOGW(TAG, "Карта смонтирована");
 
 				if (sd_ok) {
 					const char *csv_path = MOUNT_POINT "/telemetry.csv";

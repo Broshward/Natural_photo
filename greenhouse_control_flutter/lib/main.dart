@@ -55,6 +55,9 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
   String _sdSpaceText = "SD-карта: ожидание данных...";
   bool? _newLogState; // true = включить лог, false = выключить, null = не менять  
   bool _getLogRequested = false;
+  int? _newDarkThreshold;        // Отложенная команда изменения порога
+  int _currentDarkThreshold = 200; // Текущий порог, отображаемый на экране
+
 
   @override
   void initState() {
@@ -183,6 +186,7 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
     if (_newLogState != null) queue.add(_newLogState! ? "log on" : "log off");
     if (_getLogRequested) queue.add("GET_LOG");
     if (_otaMode) queue.add("OTA");
+    if (_newDarkThreshold != null) queue.add("dark $_newDarkThreshold");
     
     return queue.isEmpty ? "Очередь команд: пусто" : "Ждут отправки: ${queue.join(', ')}";
   }
@@ -209,7 +213,7 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
       
     // Константы протокола (меняются только здесь!)
     const int baseHeaderInts = 4; // 4 числа = 16 байт (базовый заголовок)
-    const int pingExtraInts  = 3; // +3 числа = 8 байт (индекс последнего кадра + интервал сна + текущее время)
+    const int pingExtraInts  = 4; // +4 числа = индекс, интервал, время, порог темноты
 
     try {
       // 1. Читаем базовый заголовок (4 числа uint32)
@@ -235,7 +239,8 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
         final extra = extraBytes.buffer.asUint32List();
         final int boardIntervalSec    = extra[0]; // Пятое  число с платы (интервал сна)
         final int lastSavedFrameIndex = extra[1]; // Шестое число с платы
-        final int boardTimeSec = extra[2];
+        final int boardTimeSec        = extra[2];
+        final int boardDarkThreshold  = extra[3]; // 8-е число с платы!        
 
         // Форматируем время платы в красивую строку ЧЧ:ММ:СС (и дату ДД.ММ)
         final dt = DateTime.fromMillisecondsSinceEpoch(boardTimeSec * 1000);
@@ -274,6 +279,7 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
           _localFramesCount = maxSavedIdx;
           if (boardIntervalSec > 0) _currentIntervalSec = boardIntervalSec;
           _boardTimeText = "Время платы: $boardTimeStr";          
+          _currentDarkThreshold = boardDarkThreshold;
         });
 
         // --- Очередь ручных команд (строго по приоритету) ---
@@ -332,6 +338,19 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
           _getLogRequested = false;
           commandSent = true;
           print("📊 [FLUTTER] Отправлен запрос скачивания лога");
+          await Future.delayed(const Duration(milliseconds: 50));
+        }
+
+        // Приоритет №2.7: Порог яркости
+        if (_newDarkThreshold != null) {
+          final int sentDark = _newDarkThreshold!;
+          client.add(Uint8List.fromList("DARK:$sentDark".codeUnits));
+          await client.flush();
+          setState(() {
+            _currentDarkThreshold = sentDark; // Сразу обновляем цифру на экране!
+            _newDarkThreshold = null;
+          });
+          commandSent = true;
           await Future.delayed(const Duration(milliseconds: 50));
         }
 
@@ -421,6 +440,7 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
       setState(() {
         if (originalFileName.endsWith('.csv')) {
           _statusText = "📊 Лог сохранён: greenhouse_archive/$originalFileName";
+          print("📊 [FLUTTER] Успешно скачан файл логов: $originalFileName (${jpegBytes.length} байт)");          
         } else {
           _jpegBytes = jpegBytes;
           _statusText = "Скачан кадр: $originalFileName";
@@ -499,6 +519,19 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
           _statusText = "❌ Ошибка: используйте 'log on' или 'log off'";
         });
       }
+    } else if (upperCmd.startsWith('DARK ') || upperCmd.startsWith('DARK:')) {
+      final rawVal = upperCmd.substring(5).trim();
+      final val = int.tryParse(rawVal);
+      if (val != null && val >= 0 && val <= 255) {
+        setState(() {
+          _newDarkThreshold = val;
+          _statusText = "🌗 Порог яркости $val отложен до подключения...";
+        });
+      } else {
+        setState(() {
+          _statusText = "❌ Ошибка: укажите порог от 0 до 255 (пример: dark 180)";
+        });
+      }
     } else {
       setState(() {
         _statusText = "❌ Ошибка: Неизвестная команда '$command'!";
@@ -540,6 +573,7 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
             Text(_queuedCommandsText),
             Text(_boardTimeText),
             Text(_sdSpaceText),
+            Text("🌗 Порог темноты (max_luma): $_currentDarkThreshold"),            
 
             // =======================================================================
             // НАШ НОВЫЙ БЛОК: ИНДИКАТОР ОЧЕРЕДИ СКАЧИВАНИЯ КАДРОВ
@@ -614,6 +648,9 @@ class _GreenhouseScreenState extends State<GreenhouseScreen> {
                                   
                                   Text('get_log', style: TextStyle(fontWeight: FontWeight.bold)),
                                   Text('Загрузить telemetry.csv\n'),
+
+                                  Text('dark <0..255>', style: TextStyle(fontWeight: FontWeight.bold)),
+                                  Text('Порог яркости max_luma для отсечки ночи (пример: dark 180)\n'),
                                   
                                   Text('format', style: TextStyle(fontWeight: FontWeight.bold, color: Colors.red)),
                                   Text('Полная очистка SD-карты теплицы\n'),
