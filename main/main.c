@@ -116,6 +116,10 @@ RTC_DATA_ATTR static uint32_t rtc_boot_id = 0;
 static bool log_enabled = false;
 static bool get_log_requested = false;
 
+// Храним рабочую экспозицию в памяти глубокого сна (не сбрасывается между кадрами!)
+RTC_DATA_ATTR static int rtc_saved_aec_value = -1;
+RTC_DATA_ATTR static int rtc_saved_agc_gain  = -1;
+
 // Структура одной строки CSV-лога за текущий сеанс
 typedef struct {
     uint32_t    boot_id;
@@ -232,6 +236,34 @@ void write_csv_log_to_sd(void)
     ESP_LOGI(TAG, "[📊] Строка телеметрии записана в telemetry.csv (status=%s)", current_log.status);
 }
 
+void configure_sensor_for_timelapse(void) 
+{
+    sensor_t *s = esp_camera_sensor_get();
+    if (!s) return;
+
+    s->set_quality(s, 5);
+    s->set_gainceiling(s, GAINCEILING_4X);
+    s->set_whitebal(s, 1);
+    s->set_awb_gain(s, 1);
+    s->set_wb_mode(s, 1); // 1 = Sunny
+
+    if (rtc_saved_aec_value > 0 && rtc_saved_agc_gain >= 0) {
+        s->set_exposure_ctrl(s, 0);
+        s->set_gain_ctrl(s, 0);
+        vTaskDelay(pdMS_TO_TICKS(10));
+        
+        s->set_aec_value(s, rtc_saved_aec_value);
+        s->set_agc_gain(s, rtc_saved_agc_gain);
+        ESP_LOGI(TAG, "[📸] Загружена экспозиция из RTC: aec=%d, gain=%d", 
+                 rtc_saved_aec_value, rtc_saved_agc_gain);
+    } else {
+        // Первый старт после подачи питания: включаем автоэкспозицию для калибровки
+        s->set_exposure_ctrl(s, 1);
+        s->set_gain_ctrl(s, 1);
+        ESP_LOGI(TAG, "[📸] Первый старт: автоэкспозиция включена.");
+    }
+}
+
 static esp_err_t init_camera(void)
 {
     //initialize the camera
@@ -243,6 +275,7 @@ static esp_err_t init_camera(void)
         return err;
     }
 
+	configure_sensor_for_timelapse();
     return ESP_OK;
 }
 
@@ -543,7 +576,6 @@ bool send_info()
     if (sock < 0) return false;
 
     uint32_t bat_mv = read_battery_millivolts();
-	current_log.vbat_mv = bat_mv;
     uint32_t free_mb = get_sd_free_mb();
 
 	time_t now;
@@ -731,101 +763,6 @@ bool send_file(uint8_t *buf, size_t len, uint32_t index, const char *full_path)
     return (ack_idx == (int32_t)index) ? true : false;
 }
 
-camera_fb_t *take_photo(void)
-{
-#if defined(CONFIG_CAMERA_AF_SUPPORT) && CONFIG_CAMERA_AF_SUPPORT
-    // Initialize autofocus if configured and supported by the sensor.
-    // In menuconfig: Component config → Camera configuration → Enable autofocus support
-    maybe_init_autofocus();
-#endif
-    // === ШАГ 1: ИНИЦИАЛИЗАЦИЯ КАМЕРЫ НА КРУГЕ ЦИКЛА ===
-    ESP_LOGI(TAG, "Инициализация камеры...");
-    // Вызываем родную функцию примера, которая настраивает камеру
-    if (init_camera() != ESP_OK) {
-        ESP_LOGE(TAG, "[-] Сбой инициализации камеры на этом круге! Пробуем через 5 секунд...");
-        return NULL;
-    }
-
-    sensor_t *s = esp_camera_sensor_get();
-    if (s) {
-        s->set_quality(s, 5); 
-        vTaskDelay(pdMS_TO_TICKS(50));
-    }
-
-	ESP_LOGW(TAG, "[*] Запуск безопасного цикла захвата кадра...");
-	int attempt = 0;
-	while (get_total_awake_sec() <= (sleep_interval_sec - 5)) {
-		attempt++;
-
-		// === ШАГ 2: ЗАХВАТ КАДРА ===
-		ESP_LOGI(TAG, "Taking picture...");
-		camera_fb_t *pic = esp_camera_fb_get();
-
-		if (pic == NULL) {
-			ESP_LOGE(TAG, "[-] Ошибка: Кадр не получен (Timeout/NO-EOI).");
-			if (attempt>3) {
-				shutdown_greenhouse_camera();
-				return pic;
-			}
-		} else {
-			// ПРИНУДИТЕЛЬНО ТУШИМ КАМЕРУ ПОСЛЕ ЦИКЛА
-			shutdown_greenhouse_camera();
-
-			ESP_LOGI(TAG, "[SUCCESS] Picture taken! Its size was: %zu bytes", pic->len);
-			current_log.aec_gain  = s->status.agc_gain;
-			current_log.aec_value = s->status.aec_value;
-
-			ESP_LOGI(TAG, "[+] Камера полностью обесточена. Переходим к сетевым задачам.");
-
-			ESP_LOGW(TAG, "[SUCCESS] Валидный кадр захвачен на попытке №%d! Размер: %d байт", attempt, pic->len);
-			return pic;
-		}
-
-		ESP_LOGI(TAG, "--------------------------------------------------");
-	}
-	return NULL;
-}
-
-int get_last_file_index_from_sd(void) 
-{
-    if (rtc_saved_file_index > 0) {
-        ESP_LOGI("SD_INDEX", "[RTC-RAM] Индекс успешно взят из памяти процессора: %d", rtc_saved_file_index);
-        return rtc_saved_file_index;
-    }
-
-    ESP_LOGW("SD_INDEX", "[!] RTC-RAM пуста. Сканируем папку %s на максимальный индекс...", g_dir_path);
-    
-    DIR *dir = opendir(g_dir_path); // Используем динамический путь!
-    int max_index = 0;
-
-    if (dir) {
-        struct dirent *entry;
-        char scan_pattern[16];
-        // Собираем паттерн для sscanf динамически на основе расширения: "%%d%s" -> "%d.jpg"
-        snprintf(scan_pattern, sizeof(scan_pattern), "%%d%s", g_file_ext);
-
-        while ((entry = readdir(dir)) != NULL) {
-            // Проверяем, что файл заканчивается на наше правильное расширение (.jpg / .raw)
-            if (strstr(entry->d_name, g_file_ext) != NULL) {
-                int file_idx = 0;
-                // Ищем последний символ '_' в имени файла
-                char *underscore = strrchr(entry->d_name, '_');
-                // Считываем индекс с учетом динамического расширения
-                if (underscore && sscanf(underscore + 1, scan_pattern, &file_idx) == 1) {
-                    if (file_idx > max_index) {
-                        max_index = file_idx;
-                    }
-                }
-            }
-        }
-        closedir(dir);
-    }
-    
-    rtc_saved_file_index = max_index;
-    ESP_LOGW("SD_INDEX", "[SUCCESS] Последний индекс на флешке: %d. Сохранено в RTC!", max_index);
-    return max_index;
-}
-
 bool is_jpeg_frame_too_dark(uint8_t *jpeg_buf, size_t jpeg_len)
 {
     if (jpeg_buf == NULL || jpeg_len == 0) {
@@ -921,6 +858,136 @@ bool is_jpeg_frame_too_dark(uint8_t *jpeg_buf, size_t jpeg_len)
     }
 
     return false; // Светло (день)
+}
+
+camera_fb_t *take_photo(void)
+{
+#if defined(CONFIG_CAMERA_AF_SUPPORT) && CONFIG_CAMERA_AF_SUPPORT
+    maybe_init_autofocus();
+#endif
+    ESP_LOGI(TAG, "Инициализация камеры...");
+    if (init_camera() != ESP_OK) {
+        ESP_LOGE(TAG, "[-] Сбой инициализации камеры!");
+        return NULL;
+    }
+
+    sensor_t *s = esp_camera_sensor_get();
+
+    ESP_LOGW(TAG, "[*] Запуск цикла захвата кадра...");
+    int attempt = 0;
+    while (get_total_awake_sec() <= (sleep_interval_sec - 5)) {
+        attempt++;
+        ESP_LOGI(TAG, "Taking picture (попытка %d)...", attempt);
+        camera_fb_t *pic = esp_camera_fb_get();
+
+        if (pic == NULL) {
+            ESP_LOGE(TAG, "[-] Ошибка: Кадр не получен (Timeout/NO-EOI).");
+            if (attempt >= 3) { // Ровно 3 попытки вместо 4!
+                shutdown_greenhouse_camera();
+                return NULL;
+            }
+        } else {
+            // 1. Сразу вычисляем яркость кадра (заполняет current_log.avg_luma и max_luma)
+            bool is_dark = is_jpeg_frame_too_dark(pic->buf, pic->len);
+
+            // 2. Обновляем и плавно корректируем экспозицию для СЛЕДУЮЩЕГО сна (ДО выключения камеры!)
+            if (s && current_log.avg_luma >= 0) {
+                if (rtc_saved_aec_value <= 0) {
+                    // Первый кадр: запоминаем реальные значения, которые подобрала автоматика после съёмки
+                    rtc_saved_aec_value = s->status.aec_value;
+                    rtc_saved_agc_gain  = s->status.agc_gain;
+                    if (rtc_saved_agc_gain > 4) rtc_saved_agc_gain = 4;
+                } else {
+                    const int TARGET_MIN_LUMA = 65;   // Начинаем тянуть закат
+                    const int TARGET_MAX_LUMA = 155;  // Прикрываем рассвет
+                            const int MAX_SAFE_AEC  = 1100; // Потолок выдержки 
+							const int MAX_SAFE_GAIN = 4;    // Жёстко держим усиление низким, чтобы не шумел JPEG
+
+							// 1. Слишком яркое солнце (пересвет в светах): плавно прикрываем выдержку
+							if (current_log.max_luma >= 253 && current_log.avg_luma > 175) {
+								if (rtc_saved_agc_gain > 2) {
+									rtc_saved_agc_gain--;
+								} else if (rtc_saved_aec_value > 25) {
+									int step = (rtc_saved_aec_value * 3) / 100;
+									if (step < 2) step = 2;
+									rtc_saved_aec_value -= step;
+								}
+							}
+							// 2. Наступает закат (самые светлые участки кадра упали ниже 215): плавно тянем выдержку вверх
+							else if (current_log.max_luma < 215 && current_log.avg_luma < 145) {
+								if (rtc_saved_aec_value < MAX_SAFE_AEC) {
+									int step = (rtc_saved_aec_value * 3) / 100;
+									if (step < 2) step = 2;
+									rtc_saved_aec_value += step;
+									if (rtc_saved_aec_value > MAX_SAFE_AEC) rtc_saved_aec_value = MAX_SAFE_AEC;
+								} else if (rtc_saved_agc_gain < MAX_SAFE_GAIN) {
+									rtc_saved_agc_gain++;
+								}
+							}
+                }
+                current_log.aec_gain  = rtc_saved_agc_gain;
+                current_log.aec_value = rtc_saved_aec_value;
+            }
+
+            // 3. Теперь можно обесточить камеру
+            shutdown_greenhouse_camera();
+            ESP_LOGW(TAG, "[SUCCESS] Кадр захвачен на попытке №%d (%zu байт), avg_luma=%d, next_aec=%d", 
+                     attempt, pic->len, current_log.avg_luma, rtc_saved_aec_value);
+
+            // 4. Если кадр слишком тёмный — сразу освобождаем буфер и возвращаем NULL
+            if (is_dark) {
+                ESP_LOGW(TAG, "[🌙] Кадр отброшен по порогу темноты (%d < %u).", 
+                         current_log.max_luma, current_dark_threshold);
+                current_log.status = "SKIP_DARK";
+                esp_camera_fb_return(pic);
+                return NULL;
+            }
+
+            return pic;
+        }
+    }
+    shutdown_greenhouse_camera();
+    return NULL;
+}
+
+int get_last_file_index_from_sd(void) 
+{
+    if (rtc_saved_file_index > 0) {
+        ESP_LOGI("SD_INDEX", "[RTC-RAM] Индекс успешно взят из памяти процессора: %d", rtc_saved_file_index);
+        return rtc_saved_file_index;
+    }
+
+    ESP_LOGW("SD_INDEX", "[!] RTC-RAM пуста. Сканируем папку %s на максимальный индекс...", g_dir_path);
+    
+    DIR *dir = opendir(g_dir_path); // Используем динамический путь!
+    int max_index = 0;
+
+    if (dir) {
+        struct dirent *entry;
+        char scan_pattern[16];
+        // Собираем паттерн для sscanf динамически на основе расширения: "%%d%s" -> "%d.jpg"
+        snprintf(scan_pattern, sizeof(scan_pattern), "%%d%s", g_file_ext);
+
+        while ((entry = readdir(dir)) != NULL) {
+            // Проверяем, что файл заканчивается на наше правильное расширение (.jpg / .raw)
+            if (strstr(entry->d_name, g_file_ext) != NULL) {
+                int file_idx = 0;
+                // Ищем последний символ '_' в имени файла
+                char *underscore = strrchr(entry->d_name, '_');
+                // Считываем индекс с учетом динамического расширения
+                if (underscore && sscanf(underscore + 1, scan_pattern, &file_idx) == 1) {
+                    if (file_idx > max_index) {
+                        max_index = file_idx;
+                    }
+                }
+            }
+        }
+        closedir(dir);
+    }
+    
+    rtc_saved_file_index = max_index;
+    ESP_LOGW("SD_INDEX", "[SUCCESS] Последний индекс на флешке: %d. Сохранено в RTC!", max_index);
+    return max_index;
 }
 
 bool save_photo_to_sd(camera_fb_t *fb, int index) 
@@ -1225,6 +1292,8 @@ void app_main(void)
 	}	
 	
 	if (sd_ok && global_card_handle) {
+		uint32_t bat_mv = read_battery_millivolts();
+		current_log.vbat_mv = bat_mv;
 		write_csv_log_to_sd(); // Пишем строку в telemetry.csv
 		esp_vfs_fat_sdcard_unmount(MOUNT_POINT, global_card_handle);
 	}
