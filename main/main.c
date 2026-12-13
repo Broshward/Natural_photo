@@ -891,43 +891,46 @@ camera_fb_t *take_photo(void)
             bool is_dark = is_jpeg_frame_too_dark(pic->buf, pic->len);
 
             // 2. Обновляем и плавно корректируем экспозицию для СЛЕДУЮЩЕГО сна (ДО выключения камеры!)
-            if (s && current_log.avg_luma >= 0) {
-                if (rtc_saved_aec_value <= 0) {
-                    // Первый кадр: запоминаем реальные значения, которые подобрала автоматика после съёмки
-                    rtc_saved_aec_value = s->status.aec_value;
-                    rtc_saved_agc_gain  = s->status.agc_gain;
-                    if (rtc_saved_agc_gain > 4) rtc_saved_agc_gain = 4;
-                } else {
-                    const int TARGET_MIN_LUMA = 65;   // Начинаем тянуть закат
-                    const int TARGET_MAX_LUMA = 155;  // Прикрываем рассвет
-                            const int MAX_SAFE_AEC  = 1100; // Потолок выдержки 
-							const int MAX_SAFE_GAIN = 4;    // Жёстко держим усиление низким, чтобы не шумел JPEG
+			if (s && current_log.max_luma >= 0) {
+				if (rtc_saved_aec_value <= 0) {
+					// Первый запуск: берём стартовые значения от автоматики
+					rtc_saved_aec_value = s->status.aec_value;
+					rtc_saved_agc_gain  = s->status.agc_gain;
+					if (rtc_saved_agc_gain > 4) rtc_saved_agc_gain = 4;
+				} else {
+					const int MAX_SAFE_AEC  = 1100; // Максимальная безопасная выдержка
+					const int MAX_SAFE_GAIN = 4;    // Максимальное усиление без шума JPEG
 
-							// 1. Слишком яркое солнце (пересвет в светах): плавно прикрываем выдержку
-							if (current_log.max_luma >= 253 && current_log.avg_luma > 175) {
-								if (rtc_saved_agc_gain > 2) {
-									rtc_saved_agc_gain--;
-								} else if (rtc_saved_aec_value > 25) {
-									int step = (rtc_saved_aec_value * 3) / 100;
-									if (step < 2) step = 2;
-									rtc_saved_aec_value -= step;
-								}
-							}
-							// 2. Наступает закат (самые светлые участки кадра упали ниже 215): плавно тянем выдержку вверх
-							else if (current_log.max_luma < 215 && current_log.avg_luma < 145) {
-								if (rtc_saved_aec_value < MAX_SAFE_AEC) {
-									int step = (rtc_saved_aec_value * 3) / 100;
-									if (step < 2) step = 2;
-									rtc_saved_aec_value += step;
-									if (rtc_saved_aec_value > MAX_SAFE_AEC) rtc_saved_aec_value = MAX_SAFE_AEC;
-								} else if (rtc_saved_agc_gain < MAX_SAFE_GAIN) {
-									rtc_saved_agc_gain++;
-								}
-							}
-                }
-                current_log.aec_gain  = rtc_saved_agc_gain;
-                current_log.aec_value = rtc_saved_aec_value;
-            }
+					// 1. СЛИШКОМ ЯРКО (вышло солнце, пересвет >= 253): сначала убираем gain в 0, затем убавляем выдержку
+					if (current_log.max_luma >= 253 && current_log.avg_luma > 175) {
+						if (rtc_saved_agc_gain > 0) {
+							rtc_saved_agc_gain--;
+						} else if (rtc_saved_aec_value > 20) {
+							int step = (rtc_saved_aec_value * 5) / 100;
+							if (step < 1) step = 1;
+							rtc_saved_aec_value -= step;
+						}
+					}
+					// 2. ТЕМНЕЕТ (закат, яркость упала ниже 215): тянем выдержку шагом 7%, чтобы успевать за закатом
+					else if (current_log.max_luma < 215) {
+						if (rtc_saved_aec_value < MAX_SAFE_AEC) {
+							int step = (rtc_saved_aec_value * 7) / 100;
+							if (step < 2) step = 2;
+							rtc_saved_aec_value += step;
+							if (rtc_saved_aec_value > MAX_SAFE_AEC) rtc_saved_aec_value = MAX_SAFE_AEC;
+						} else if (rtc_saved_agc_gain < MAX_SAFE_GAIN) {
+							rtc_saved_agc_gain++;
+						}
+					}
+					// 3. ДНЁМ (max_luma от 215 до 252): выдержку НЕ трогаем, но если gain > 0 — плавно опускаем его в 0
+					else if (rtc_saved_agc_gain > 0) {
+						rtc_saved_agc_gain--;
+					}
+				}
+
+				current_log.aec_gain  = rtc_saved_agc_gain;
+				current_log.aec_value = rtc_saved_aec_value;
+			}
 
             // 3. Теперь можно обесточить камеру
             shutdown_greenhouse_camera();
